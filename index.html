@@ -152,18 +152,19 @@ const phAll=()=>rq(os('photos').getAll());
 const phPut0=p=>rq(os('photos','readwrite').put(p));
 const phPut=async p=>{const r=await phPut0(p);uploadPhoto(p);return r};
 const phDel0=id=>rq(os('photos','readwrite').delete(id));
-const phDel=id=>{if(syncReady)api({action:'deletePhoto',password:passGet(),id}).catch(()=>{});return phDel0(id)};
+const phDel=id=>{if(syncReady)api({action:'deletePhoto',id}).catch(()=>{});return phDel0(id)};
 
 /* 3c. CLOUD SYNC + DEVICE LOCK */
 const SYNC_URL='https://script.google.com/macros/s/AKfycbyybpfhX5Vj3j7dxV5Qyy7iXtmTPZklADO-TxaBjR-PXrsUwEfGKSO4FXRICE0zHxc1/exec';
-const LSKEY='apexfit.pass.v1';
+const LSKEY='apexfit.auth.v1';
 let syncReady=false,syncT,dirtyTs=0;
+const authGet=()=>{try{return localStorage.getItem(LSKEY)||''}catch(e){return ''}};
+const authSet=v=>{try{localStorage.setItem(LSKEY,v)}catch(e){}};
+const authClear=()=>{try{localStorage.removeItem(LSKEY)}catch(e){}};
+const authFields=()=>{const v=authGet();return v.indexOf('tok:')===0?{token:v.slice(4)}:(v?{password:v}:{})};
 const markDirty=k=>{if(k==='localTs'||k==='lastSync')return;dirtyTs=Date.now();kvSet0('localTs',dirtyTs);clearTimeout(syncT);syncT=setTimeout(()=>pushState(),1500)};
-const passGet=()=>{try{return localStorage.getItem(LSKEY)||''}catch(e){return ''}};
-const passSet=p=>{try{localStorage.setItem(LSKEY,p)}catch(e){}};
-const passClear=()=>{try{localStorage.removeItem(LSKEY)}catch(e){}};
 async function api(body){
-  const r=await fetch(SYNC_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body)});
+  const r=await fetch(SYNC_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({},authFields(),body))});
   return r.json();
 }
 function syncMsg(t){const el=$('#syncst');if(el)el.textContent=t}
@@ -171,8 +172,9 @@ async function pushState(){
   if(!syncReady)return;
   try{
     const state=JSON.stringify({app:'ApexFitSync',v:1,updatedAt:dirtyTs||Date.now(),cfg:S.cfg,sessions:S.sessions,weights:S.weights,draft:await kvGet('draft',null)});
-    const res=await api({action:'save',password:passGet(),state});
+    const res=await api({action:'save',state});
     if(res.ok){await kvSet0('lastSync',Date.now());syncMsg('Synced online just now')}
+    else if(res.error==='unauthorized'||res.error==='wrong_password'){syncReady=false;authClear();showLock('This device was signed out. Enter your password to reconnect.')}
     else syncMsg('Sync failed: '+(res.error||'unknown'));
   }catch(e){syncMsg('Offline. Will sync when you are back online.')}
 }
@@ -183,6 +185,12 @@ async function applyRemote(st){
   if(st.draft)await kvSet0('draft',st.draft);else await kvDel0('draft');
   dirtyTs=st.updatedAt||Date.now();await kvSet0('localTs',dirtyTs);
 }
+async function tryAuth(pw){
+  let res=await api({action:'login',password:pw});
+  if(res.error==='unknown_action')res=await api({action:'load',password:pw}); /* older backend without tokens */
+  if(res.error==='uninitialized'){const r2=await api({action:'init',password:pw});if(r2.ok)r2.freshInit=true;res=r2}
+  return res;
+}
 function showLock(msg){
   const ov=$('#lock');ov.classList.add('on');
   const m=$('#lkmsg');m.textContent=msg||'';
@@ -192,20 +200,17 @@ function showLock(msg){
     if(pw.length<4){m.textContent='Use at least 4 characters.';return}
     go.disabled=true;m.textContent='Checking...';
     try{
-      let res=await api({action:'load',password:pw});
-      if(res.error==='uninitialized'){
-        res=await api({action:'init',password:pw});
-        if(!res.ok){m.textContent=res.error==='weak_password'?'Use at least 4 characters.':'Something went wrong. Try again.';go.disabled=false;return}
-        passSet(pw);syncReady=true;ov.classList.remove('on');
-        toast('Password set. Backing up your data online...');pushState();syncPhotos();return;
-      }
+      const res=await tryAuth(pw);
       if(res.error==='wrong_password'){m.textContent='Wrong password. Try again.';go.disabled=false;return}
       if(res.error==='locked'){m.textContent='Too many wrong tries. Wait one minute.';go.disabled=false;return}
+      if(res.error==='weak_password'){m.textContent='Use at least 4 characters.';go.disabled=false;return}
       if(!res.ok){m.textContent='Something went wrong. Try again.';go.disabled=false;return}
+      authSet(res.token?'tok:'+res.token:'pw:'+pw);
+      syncReady=true;
       const st=res.state?JSON.parse(res.state):null;
-      passSet(pw);syncReady=true;
-      if(st&&(st.updatedAt||0)>dirtyTs){await applyRemote(st);location.reload();return}
+      if(st&&(st.updatedAt||0)>dirtyTs){ov.classList.remove('on');await applyRemote(st);location.reload();return}
       ov.classList.remove('on');
+      if(res.freshInit)toast('Password set. Backing up your data online...');
       if(!st||dirtyTs>(st.updatedAt||0))pushState();
       syncPhotos();
     }catch(e){m.textContent='No connection. Try again when you are online.';go.disabled=false}
@@ -215,12 +220,12 @@ function showLock(msg){
 }
 window.addEventListener('online',()=>{pushState();syncPhotos()});
 const poseNameOf=id=>{const l=S.cfg.poses||POSES.map(n=>({id:n,name:n,arch:false}));const x=l.find(y=>y.id===id);return x?x.name:'Other'};
-const uploadPhoto=async p=>{if(!syncReady)return;try{await api({action:'savePhoto',password:passGet(),photo:{id:p.id,poseId:p.poseId,poseName:poseNameOf(p.poseId),date:p.date,ts:p.ts,bw:p.bw,thumb:p.thumb,full:p.full}})}catch(e){}};
+const uploadPhoto=async p=>{if(!syncReady)return;try{await api({action:'savePhoto',photo:{id:p.id,poseId:p.poseId,poseName:poseNameOf(p.poseId),date:p.date,ts:p.ts,bw:p.bw,thumb:p.thumb,full:p.full}})}catch(e){}};
 let photoSyncRun=false;
 async function syncPhotos(){
   if(!syncReady||photoSyncRun)return;photoSyncRun=true;
   try{
-    const res=await api({action:'listPhotos',password:passGet()});
+    const res=await api({action:'listPhotos'});
     if(!res.ok)return;
     const serverIds=new Set((res.photos||[]).map(p=>p.id));
     const local=await phAll();
@@ -228,8 +233,8 @@ async function syncPhotos(){
     const localIds=new Set(local.map(p=>p.id));
     for(const m of (res.photos||[]))if(!localIds.has(m.id)){
       try{
-        const t=await api({action:'getPhoto',password:passGet(),id:m.id,which:'thumb'});
-        const f=await api({action:'getPhoto',password:passGet(),id:m.id,which:'full'});
+        const t=await api({action:'getPhoto',id:m.id,which:'thumb'});
+        const f=await api({action:'getPhoto',id:m.id,which:'full'});
         if(t.ok&&f.ok)await phPut0({id:m.id,poseId:m.poseId,date:m.date,ts:m.ts,bw:m.bw,thumb:t.data,full:f.data});
       }catch(e){}
     }
@@ -449,14 +454,14 @@ async function sPhotos(sh){
   if(!curPose||!poses.find(p=>p.id===curPose))curPose=poses[0]&&poses[0].id;
   const tabs=add(sh,`<div class="tabs">${poses.map(p=>`<button class="chip${p.id===curPose?' on':''}" data-p="${esc(p.id)}">${esc(p.name)}</button>`).join('')}<button class="chip" id="addp">+ Pose</button></div>`);
   tabs.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{curPose=b.dataset.p;S.sel=[];openSheet(sPhotos)});
-  tabs.querySelector('#addp').onclick=async()=>{const n=prompt('Pose name');if(!n)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));list.push({id:'p'+Date.now(),name:n.trim().slice(0,30),arch:false});S.cfg.poses=list;await kvSet('cfg',S.cfg);if(syncReady)api({action:'ensureFolder',password:passGet(),name:n.trim().slice(0,30)}).catch(()=>{});openSheet(sPhotos)};
+  tabs.querySelector('#addp').onclick=async()=>{const n=prompt('Pose name');if(!n)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));list.push({id:'p'+Date.now(),name:n.trim().slice(0,30),arch:false});S.cfg.poses=list;await kvSet('cfg',S.cfg);if(syncReady)api({action:'ensureFolder',name:n.trim().slice(0,30)}).catch(()=>{});openSheet(sPhotos)};
   const row=add(sh,`<div style="display:flex;gap:8px;flex-wrap:wrap"><label class="chip on" style="cursor:pointer">+ Add photo<input type="file" accept="image/*" id="fi" hidden></label>
    <button class="chip${S.cfg.blurPhoto?' on':''}" id="b1">Blur photos</button><button class="chip${S.cfg.blurWeight?' on':''}" id="b2">Blur weight</button><button class="chip" id="ren">Rename pose</button><button class="chip" id="arc">Hide pose</button></div>`);
   row.querySelector('#fi').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const img=await loadImg(f);const bwr=[...S.weights].sort((a,b)=>a.id-b.id).slice(-1)[0];
     await phPut({id:'ph'+Date.now(),poseId:curPose,date:today(),ts:Date.now(),bw:bwr?bwr.kg:null,thumb:scaled(img,400,.8),full:scaled(img,1600,.88)});toast('Photo saved');openSheet(sPhotos)}catch(err){toast('Could not read that image')}};
   row.querySelector('#b1').onclick=async()=>{S.cfg.blurPhoto=!S.cfg.blurPhoto;await kvSet('cfg',S.cfg);openSheet(sPhotos)};
   row.querySelector('#b2').onclick=async()=>{S.cfg.blurWeight=!S.cfg.blurWeight;await kvSet('cfg',S.cfg);openSheet(sPhotos)};
-  row.querySelector('#ren').onclick=async()=>{if(!curPose)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));const cur=list.find(p=>p.id===curPose);const nn=prompt('New name for "'+cur.name+'"',cur.name);if(!nn||!nn.trim()||nn.trim()===cur.name)return;const oldName=cur.name;cur.name=nn.trim().slice(0,30);S.cfg.poses=list;await kvSet('cfg',S.cfg);if(syncReady)api({action:'renameFolder',password:passGet(),oldName:oldName,newName:cur.name}).catch(()=>{});openSheet(sPhotos)};
+  row.querySelector('#ren').onclick=async()=>{if(!curPose)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));const cur=list.find(p=>p.id===curPose);const nn=prompt('New name for "'+cur.name+'"',cur.name);if(!nn||!nn.trim()||nn.trim()===cur.name)return;const oldName=cur.name;cur.name=nn.trim().slice(0,30);S.cfg.poses=list;await kvSet('cfg',S.cfg);if(syncReady)api({action:'renameFolder',oldName:oldName,newName:cur.name}).catch(()=>{});openSheet(sPhotos)};
   row.querySelector('#arc').onclick=async()=>{if(!curPose)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));list.find(p=>p.id===curPose).arch=true;S.cfg.poses=list;await kvSet('cfg',S.cfg);curPose=null;openSheet(sPhotos)};
   const ph=photoCache.filter(p=>p.poseId===curPose).sort((a,b)=>b.ts-a.ts);
   const g=add(sh,`<div class="box"><div class="mu" style="margin-bottom:8px">${ph.length?'Tap photos to select 2 to 4 for comparison.':'No photos in this pose yet.'}</div><div class="grid">${ph.map(p=>`<div class="ph${S.sel.includes(p.id)?' sel':''}" data-id="${p.id}"><img class="${S.cfg.blurPhoto?'bl':''}" src="${p.thumb}" alt=""><div class="st"><span>${p.date}</span><span class="${S.cfg.blurWeight?'bl':''}">${p.bw?fmt(p.bw)+' kg':''}</span></div></div>`).join('')}</div></div>`);
@@ -475,7 +480,8 @@ function sSettings(sh){
   b.querySelector('#t1').onclick=async()=>{S.cfg.theme=S.cfg.theme==='dark'?'light':'dark';await kvSet('cfg',S.cfg);document.documentElement.dataset.theme=S.cfg.theme;$('#tc').content=S.cfg.theme==='dark'?'#111827':'#F6F5F0';openSheet(sSettings)};
   b.querySelector('#t2').onclick=async()=>{S.cfg.mute=!S.cfg.mute;await kvSet('cfg',S.cfg);openSheet(sSettings)};
   add(sh,'<div class="box"><b>Online sync</b><div class="mu" id="syncst">'+(syncReady?'Connected':'Not connected')+'</div><div class="mu">Photos back up to Google Drive &rsaquo; ApexFit Photos</div></div>');
-  add(sh,'<button class="btn g">Forget password on this device</button>').onclick=()=>{if(!confirm('This device will ask for your password next time it opens.'))return;passClear();toast('This device will ask for the password next time')};
+  add(sh,'<button class="btn g">Sign out this device</button>').onclick=async()=>{if(!confirm('This device will ask for your password next time it opens.'))return;try{await api({action:'logout'})}catch(e){}authClear();syncReady=false;toast('This device is signed out')};
+  add(sh,'<button class="btn g">Sign out other devices</button>').onclick=async()=>{if(!confirm('Every other phone or browser will be signed out. Continue?'))return;try{await api({action:'revokeOthers'});toast('Other devices signed out')}catch(e){toast('No connection. Try again later.')}};
   add(sh,`<div class="box"><b>Next B session</b><div class="mu">Exercise 5 in Workout B alternates Leg Curl and RDL every 2 completed B sessions. Use the Swap button on the card to flip it manually.</div></div>`);
   add(sh,'<button class="btn g">Export backup (.json)</button>').onclick=async()=>{const kv={};for(const k of ['cfg','sessions','weights'])kv[k]=await kvGet(k,null);const data={app:'ApexFit',v:3,kv,photos:await phAll()};
     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));a.download='apexfit-backup-'+today()+'.json';document.body.appendChild(a);a.click();a.remove();toast('Backup exported')};
@@ -495,17 +501,16 @@ function sSettings(sh){
   else initSets();
   shell();
   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.rest.run)tick()});
-  const pw=passGet();
-  if(!pw){showLock('');return}
+  if(!authGet()){showLock('');return}
   try{
-    const res=await api({action:'load',password:pw});
+    const res=await api({action:'load'});
     if(res.ok){
       syncReady=true;
       const st=res.state?JSON.parse(res.state):null;
       if(st&&(st.updatedAt||0)>dirtyTs){await applyRemote(st);location.reload();return}
       if(!st||dirtyTs>(st.updatedAt||0))pushState();
       syncPhotos();
-    }else if(res.error==='wrong_password'||res.error==='uninitialized'){passClear();showLock('Enter your password to sync this device.')}
+    }else if(res.error==='wrong_password'||res.error==='unauthorized'||res.error==='uninitialized'){authClear();showLock('Enter your password to sync this device.')}
   }catch(e){/* offline: keep working locally, sync retries on next change */}
 })();
 if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
