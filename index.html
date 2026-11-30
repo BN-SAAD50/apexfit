@@ -214,7 +214,8 @@ function showLock(msg){
   $('#lkpw').onkeydown=e=>{if(e.key==='Enter')submit()};
 }
 window.addEventListener('online',()=>{pushState();syncPhotos()});
-const uploadPhoto=async p=>{if(!syncReady)return;try{await api({action:'savePhoto',password:passGet(),photo:{id:p.id,poseId:p.poseId,date:p.date,ts:p.ts,bw:p.bw,thumb:p.thumb,full:p.full}})}catch(e){}};
+const poseNameOf=id=>{const l=S.cfg.poses||POSES.map(n=>({id:n,name:n,arch:false}));const x=l.find(y=>y.id===id);return x?x.name:'Other'};
+const uploadPhoto=async p=>{if(!syncReady)return;try{await api({action:'savePhoto',password:passGet(),photo:{id:p.id,poseId:p.poseId,poseName:poseNameOf(p.poseId),date:p.date,ts:p.ts,bw:p.bw,thumb:p.thumb,full:p.full}})}catch(e){}};
 let photoSyncRun=false;
 async function syncPhotos(){
   if(!syncReady||photoSyncRun)return;photoSyncRun=true;
@@ -448,13 +449,14 @@ async function sPhotos(sh){
   if(!curPose||!poses.find(p=>p.id===curPose))curPose=poses[0]&&poses[0].id;
   const tabs=add(sh,`<div class="tabs">${poses.map(p=>`<button class="chip${p.id===curPose?' on':''}" data-p="${esc(p.id)}">${esc(p.name)}</button>`).join('')}<button class="chip" id="addp">+ Pose</button></div>`);
   tabs.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{curPose=b.dataset.p;S.sel=[];openSheet(sPhotos)});
-  tabs.querySelector('#addp').onclick=async()=>{const n=prompt('Pose name');if(!n)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));list.push({id:'p'+Date.now(),name:n.trim().slice(0,30),arch:false});S.cfg.poses=list;await kvSet('cfg',S.cfg);openSheet(sPhotos)};
+  tabs.querySelector('#addp').onclick=async()=>{const n=prompt('Pose name');if(!n)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));list.push({id:'p'+Date.now(),name:n.trim().slice(0,30),arch:false});S.cfg.poses=list;await kvSet('cfg',S.cfg);if(syncReady)api({action:'ensureFolder',password:passGet(),name:n.trim().slice(0,30)}).catch(()=>{});openSheet(sPhotos)};
   const row=add(sh,`<div style="display:flex;gap:8px;flex-wrap:wrap"><label class="chip on" style="cursor:pointer">+ Add photo<input type="file" accept="image/*" id="fi" hidden></label>
-   <button class="chip${S.cfg.blurPhoto?' on':''}" id="b1">Blur photos</button><button class="chip${S.cfg.blurWeight?' on':''}" id="b2">Blur weight</button><button class="chip" id="arc">Hide pose</button></div>`);
+   <button class="chip${S.cfg.blurPhoto?' on':''}" id="b1">Blur photos</button><button class="chip${S.cfg.blurWeight?' on':''}" id="b2">Blur weight</button><button class="chip" id="ren">Rename pose</button><button class="chip" id="arc">Hide pose</button></div>`);
   row.querySelector('#fi').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const img=await loadImg(f);const bwr=[...S.weights].sort((a,b)=>a.id-b.id).slice(-1)[0];
     await phPut({id:'ph'+Date.now(),poseId:curPose,date:today(),ts:Date.now(),bw:bwr?bwr.kg:null,thumb:scaled(img,400,.8),full:scaled(img,1600,.88)});toast('Photo saved');openSheet(sPhotos)}catch(err){toast('Could not read that image')}};
   row.querySelector('#b1').onclick=async()=>{S.cfg.blurPhoto=!S.cfg.blurPhoto;await kvSet('cfg',S.cfg);openSheet(sPhotos)};
   row.querySelector('#b2').onclick=async()=>{S.cfg.blurWeight=!S.cfg.blurWeight;await kvSet('cfg',S.cfg);openSheet(sPhotos)};
+  row.querySelector('#ren').onclick=async()=>{if(!curPose)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));const cur=list.find(p=>p.id===curPose);const nn=prompt('New name for "'+cur.name+'"',cur.name);if(!nn||!nn.trim()||nn.trim()===cur.name)return;const oldName=cur.name;cur.name=nn.trim().slice(0,30);S.cfg.poses=list;await kvSet('cfg',S.cfg);if(syncReady)api({action:'renameFolder',password:passGet(),oldName:oldName,newName:cur.name}).catch(()=>{});openSheet(sPhotos)};
   row.querySelector('#arc').onclick=async()=>{if(!curPose)return;const list=S.cfg.poses||POSES.map(x=>({id:x,name:x,arch:false}));list.find(p=>p.id===curPose).arch=true;S.cfg.poses=list;await kvSet('cfg',S.cfg);curPose=null;openSheet(sPhotos)};
   const ph=photoCache.filter(p=>p.poseId===curPose).sort((a,b)=>b.ts-a.ts);
   const g=add(sh,`<div class="box"><div class="mu" style="margin-bottom:8px">${ph.length?'Tap photos to select 2 to 4 for comparison.':'No photos in this pose yet.'}</div><div class="grid">${ph.map(p=>`<div class="ph${S.sel.includes(p.id)?' sel':''}" data-id="${p.id}"><img class="${S.cfg.blurPhoto?'bl':''}" src="${p.thumb}" alt=""><div class="st"><span>${p.date}</span><span class="${S.cfg.blurWeight?'bl':''}">${p.bw?fmt(p.bw)+' kg':''}</span></div></div>`).join('')}</div></div>`);
@@ -472,7 +474,7 @@ function sSettings(sh){
   const b=add(sh,`<div class="box"><div class="row"><span>Dark theme</span><button class="sw${S.cfg.theme==='dark'?' on':''}" id="t1" aria-label="Dark theme"></button></div><div class="row"><span>Sound and vibration off</span><button class="sw${S.cfg.mute?' on':''}" id="t2" aria-label="Mute"></button></div></div>`);
   b.querySelector('#t1').onclick=async()=>{S.cfg.theme=S.cfg.theme==='dark'?'light':'dark';await kvSet('cfg',S.cfg);document.documentElement.dataset.theme=S.cfg.theme;$('#tc').content=S.cfg.theme==='dark'?'#111827':'#F6F5F0';openSheet(sSettings)};
   b.querySelector('#t2').onclick=async()=>{S.cfg.mute=!S.cfg.mute;await kvSet('cfg',S.cfg);openSheet(sSettings)};
-  add(sh,'<div class="box"><b>Online sync</b><div class="mu" id="syncst">'+(syncReady?'Connected':'Not connected')+'</div></div>');
+  add(sh,'<div class="box"><b>Online sync</b><div class="mu" id="syncst">'+(syncReady?'Connected':'Not connected')+'</div><div class="mu">Photos back up to Google Drive &rsaquo; ApexFit Photos</div></div>');
   add(sh,'<button class="btn g">Forget password on this device</button>').onclick=()=>{if(!confirm('This device will ask for your password next time it opens.'))return;passClear();toast('This device will ask for the password next time')};
   add(sh,`<div class="box"><b>Next B session</b><div class="mu">Exercise 5 in Workout B alternates Leg Curl and RDL every 2 completed B sessions. Use the Swap button on the card to flip it manually.</div></div>`);
   add(sh,'<button class="btn g">Export backup (.json)</button>').onclick=async()=>{const kv={};for(const k of ['cfg','sessions','weights'])kv[k]=await kvGet(k,null);const data={app:'ApexFit',v:3,kv,photos:await phAll()};
