@@ -2,7 +2,7 @@
 <html lang="en" data-theme="light" data-wk="A"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png"><meta name="theme-color" content="#F6F5F0" id="tc">
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="4-icon-192.png"><link rel="apple-touch-icon" href="4-icon-192.png"><meta name="theme-color" content="#F6F5F0" id="tc">
 <meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">
 <title>ApexFit</title>
 <!--
@@ -103,9 +103,20 @@ select{width:100%;height:44px;border-radius:14px;border:1px solid var(--ln);back
 .cmp input{position:absolute;left:8%;right:8%;bottom:10px;width:84%}
 .toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 14px);transform:translate(-50%,-80px);background:#141a26;color:#fff;border-radius:99px;padding:10px 18px;font-weight:700;font-size:14px;z-index:60;transition:.4s var(--ease)}.toast.on{transform:translate(-50%,0)}
 .sw{width:50px;height:30px;border-radius:99px;background:var(--ln);position:relative;transition:.3s}.sw:after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0004;transition:.3s var(--ease)}.sw.on{background:var(--ac)}.sw.on:after{left:23px}
+
+/* lock screen */
+#lock{position:fixed;inset:0;z-index:99;display:none;align-items:center;justify-content:center;background:var(--bg);padding:24px}
+#lock.on{display:flex}
+.lkcard{background:var(--card);border:1px solid var(--ln);border-radius:24px;box-shadow:var(--sh);padding:26px 22px;width:100%;max-width:360px;text-align:center}
+.lkcard h1{margin:0 0 6px;font-size:24px;letter-spacing:-.5px}
+.lkcard p{margin:0 0 16px;color:var(--mu);font-size:14px}
+.lkcard input{width:100%;height:48px;border-radius:14px;border:1px solid var(--ln);background:var(--sub);padding:0 14px;font-size:16px;margin-bottom:10px;text-align:center}
+.lkcard .btn{width:100%}
+#lkmsg{min-height:20px;margin-top:10px;font-size:13px;color:var(--warn)}
 </style></head>
 <body>
 <div id="app"></div><div id="shd"></div><div id="sheet"></div><div class="toast" id="toast"></div>
+<div id="lock"><div class="lkcard"><h1>ApexFit</h1><p>This device is locked. Enter your password to open your workouts here.</p><input id="lkpw" type="password" autocomplete="current-password" placeholder="Password"><button id="lkgo" class="btn">Open</button><div id="lkmsg"></div></div></div>
 <script>
 "use strict";
 /* 2. DEFAULT ROUTINE */
@@ -133,11 +144,96 @@ const openDB=()=>new Promise((ok,no)=>{const q=indexedDB.open('ApexFit3',1);q.on
 const rq=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 const os=(s,m)=>db.transaction(s,m).objectStore(s);
 const kvGet=async(k,d)=>{const r=await rq(os('kv').get(k));return r?r.v:d};
-const kvSet=(k,v)=>rq(os('kv','readwrite').put({k,v}));
-const kvDel=k=>rq(os('kv','readwrite').delete(k));
+const kvSet0=(k,v)=>rq(os('kv','readwrite').put({k,v}));
+const kvSet=(k,v)=>{markDirty(k);return kvSet0(k,v)};
+const kvDel0=k=>rq(os('kv','readwrite').delete(k));
+const kvDel=k=>{markDirty(k);return kvDel0(k)};
 const phAll=()=>rq(os('photos').getAll());
-const phPut=p=>rq(os('photos','readwrite').put(p));
-const phDel=id=>rq(os('photos','readwrite').delete(id));
+const phPut0=p=>rq(os('photos','readwrite').put(p));
+const phPut=async p=>{const r=await phPut0(p);uploadPhoto(p);return r};
+const phDel0=id=>rq(os('photos','readwrite').delete(id));
+const phDel=id=>{if(syncReady)api({action:'deletePhoto',password:passGet(),id}).catch(()=>{});return phDel0(id)};
+
+/* 3c. CLOUD SYNC + DEVICE LOCK */
+const SYNC_URL='https://script.google.com/macros/s/AKfycbyybpfhX5Vj3j7dxV5Qyy7iXtmTPZklADO-TxaBjR-PXrsUwEfGKSO4FXRICE0zHxc1/exec';
+const LSKEY='apexfit.pass.v1';
+let syncReady=false,syncT,dirtyTs=0;
+const markDirty=k=>{if(k==='localTs'||k==='lastSync')return;dirtyTs=Date.now();kvSet0('localTs',dirtyTs);clearTimeout(syncT);syncT=setTimeout(()=>pushState(),1500)};
+const passGet=()=>{try{return localStorage.getItem(LSKEY)||''}catch(e){return ''}};
+const passSet=p=>{try{localStorage.setItem(LSKEY,p)}catch(e){}};
+const passClear=()=>{try{localStorage.removeItem(LSKEY)}catch(e){}};
+async function api(body){
+  const r=await fetch(SYNC_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body)});
+  return r.json();
+}
+function syncMsg(t){const el=$('#syncst');if(el)el.textContent=t}
+async function pushState(){
+  if(!syncReady)return;
+  try{
+    const state=JSON.stringify({app:'ApexFitSync',v:1,updatedAt:dirtyTs||Date.now(),cfg:S.cfg,sessions:S.sessions,weights:S.weights,draft:await kvGet('draft',null)});
+    const res=await api({action:'save',password:passGet(),state});
+    if(res.ok){await kvSet0('lastSync',Date.now());syncMsg('Synced online just now')}
+    else syncMsg('Sync failed: '+(res.error||'unknown'));
+  }catch(e){syncMsg('Offline. Will sync when you are back online.')}
+}
+async function applyRemote(st){
+  S.cfg=Object.assign({theme:'light',mute:false,steps:{},poses:null,blurPhoto:false,blurWeight:false},st.cfg||{});
+  S.sessions=st.sessions||[];S.weights=st.weights||[];
+  await kvSet0('cfg',S.cfg);await kvSet0('sessions',S.sessions);await kvSet0('weights',S.weights);
+  if(st.draft)await kvSet0('draft',st.draft);else await kvDel0('draft');
+  dirtyTs=st.updatedAt||Date.now();await kvSet0('localTs',dirtyTs);
+}
+function showLock(msg){
+  const ov=$('#lock');ov.classList.add('on');
+  const m=$('#lkmsg');m.textContent=msg||'';
+  const go=$('#lkgo');go.disabled=false;
+  const submit=async()=>{
+    const pw=$('#lkpw').value;
+    if(pw.length<4){m.textContent='Use at least 4 characters.';return}
+    go.disabled=true;m.textContent='Checking...';
+    try{
+      let res=await api({action:'load',password:pw});
+      if(res.error==='uninitialized'){
+        res=await api({action:'init',password:pw});
+        if(!res.ok){m.textContent=res.error==='weak_password'?'Use at least 4 characters.':'Something went wrong. Try again.';go.disabled=false;return}
+        passSet(pw);syncReady=true;ov.classList.remove('on');
+        toast('Password set. Backing up your data online...');pushState();syncPhotos();return;
+      }
+      if(res.error==='wrong_password'){m.textContent='Wrong password. Try again.';go.disabled=false;return}
+      if(res.error==='locked'){m.textContent='Too many wrong tries. Wait one minute.';go.disabled=false;return}
+      if(!res.ok){m.textContent='Something went wrong. Try again.';go.disabled=false;return}
+      const st=res.state?JSON.parse(res.state):null;
+      passSet(pw);syncReady=true;
+      if(st&&(st.updatedAt||0)>dirtyTs){await applyRemote(st);location.reload();return}
+      ov.classList.remove('on');
+      if(!st||dirtyTs>(st.updatedAt||0))pushState();
+      syncPhotos();
+    }catch(e){m.textContent='No connection. Try again when you are online.';go.disabled=false}
+  };
+  go.onclick=submit;
+  $('#lkpw').onkeydown=e=>{if(e.key==='Enter')submit()};
+}
+window.addEventListener('online',()=>{pushState();syncPhotos()});
+const uploadPhoto=async p=>{if(!syncReady)return;try{await api({action:'savePhoto',password:passGet(),photo:{id:p.id,poseId:p.poseId,date:p.date,ts:p.ts,bw:p.bw,thumb:p.thumb,full:p.full}})}catch(e){}};
+let photoSyncRun=false;
+async function syncPhotos(){
+  if(!syncReady||photoSyncRun)return;photoSyncRun=true;
+  try{
+    const res=await api({action:'listPhotos',password:passGet()});
+    if(!res.ok)return;
+    const serverIds=new Set((res.photos||[]).map(p=>p.id));
+    const local=await phAll();
+    for(const p of local)if(!serverIds.has(p.id))await uploadPhoto(p);
+    const localIds=new Set(local.map(p=>p.id));
+    for(const m of (res.photos||[]))if(!localIds.has(m.id)){
+      try{
+        const t=await api({action:'getPhoto',password:passGet(),id:m.id,which:'thumb'});
+        const f=await api({action:'getPhoto',password:passGet(),id:m.id,which:'full'});
+        if(t.ok&&f.ok)await phPut0({id:m.id,poseId:m.poseId,date:m.date,ts:m.ts,bw:m.bw,thumb:t.data,full:f.data});
+      }catch(e){}
+    }
+  }catch(e){}finally{photoSyncRun=false}
+}
 /* state */
 const S={wk:'A',i:0,crunch:false,swap:false,sets:{},sessions:[],weights:[],cfg:{theme:'light',mute:false,steps:{},poses:null,blurPhoto:false,blurWeight:false},started:0,rest:{end:0,total:0,idle:0,run:false},dir:1,sel:[]};
 const $=s=>document.querySelector(s);
@@ -376,6 +472,8 @@ function sSettings(sh){
   const b=add(sh,`<div class="box"><div class="row"><span>Dark theme</span><button class="sw${S.cfg.theme==='dark'?' on':''}" id="t1" aria-label="Dark theme"></button></div><div class="row"><span>Sound and vibration off</span><button class="sw${S.cfg.mute?' on':''}" id="t2" aria-label="Mute"></button></div></div>`);
   b.querySelector('#t1').onclick=async()=>{S.cfg.theme=S.cfg.theme==='dark'?'light':'dark';await kvSet('cfg',S.cfg);document.documentElement.dataset.theme=S.cfg.theme;$('#tc').content=S.cfg.theme==='dark'?'#111827':'#F6F5F0';openSheet(sSettings)};
   b.querySelector('#t2').onclick=async()=>{S.cfg.mute=!S.cfg.mute;await kvSet('cfg',S.cfg);openSheet(sSettings)};
+  add(sh,'<div class="box"><b>Online sync</b><div class="mu" id="syncst">'+(syncReady?'Connected':'Not connected')+'</div></div>');
+  add(sh,'<button class="btn g">Forget password on this device</button>').onclick=()=>{if(!confirm('This device will ask for your password next time it opens.'))return;passClear();toast('This device will ask for the password next time')};
   add(sh,`<div class="box"><b>Next B session</b><div class="mu">Exercise 5 in Workout B alternates Leg Curl and RDL every 2 completed B sessions. Use the Swap button on the card to flip it manually.</div></div>`);
   add(sh,'<button class="btn g">Export backup (.json)</button>').onclick=async()=>{const kv={};for(const k of ['cfg','sessions','weights'])kv[k]=await kvGet(k,null);const data={app:'ApexFit',v:3,kv,photos:await phAll()};
     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));a.download='apexfit-backup-'+today()+'.json';document.body.appendChild(a);a.click();a.remove();toast('Backup exported')};
@@ -388,12 +486,25 @@ function sSettings(sh){
 (async()=>{
   try{await openDB()}catch(e){document.body.innerHTML='<p style="padding:24px">Storage is unavailable in this browser mode (private window?). Open the file normally to save workouts.</p>';return}
   Object.assign(S.cfg,await kvGet('cfg',{}));S.sessions=await kvGet('sessions',[]);S.weights=await kvGet('weights',[]);
+  dirtyTs=await kvGet('localTs',0);
   const l=[...S.sessions].sort((a,b)=>b.id-a.id)[0];S.wk=l?(l.wk==='A'?'B':'A'):'A';S.started=Date.now();
   const d=await kvGet('draft',null);
   if(d&&d.sets){S.wk=d.wk;S.i=d.i;S.crunch=d.crunch;S.swap=d.swap;S.started=d.started;S.sets={};initSets();for(const k of Object.keys(d.sets))if(S.sets[k]&&d.sets[k].length===S.sets[k].length)S.sets[k]=d.sets[k]}
   else initSets();
   shell();
   document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.rest.run)tick()});
+  const pw=passGet();
+  if(!pw){showLock('');return}
+  try{
+    const res=await api({action:'load',password:pw});
+    if(res.ok){
+      syncReady=true;
+      const st=res.state?JSON.parse(res.state):null;
+      if(st&&(st.updatedAt||0)>dirtyTs){await applyRemote(st);location.reload();return}
+      if(!st||dirtyTs>(st.updatedAt||0))pushState();
+      syncPhotos();
+    }else if(res.error==='wrong_password'||res.error==='uninitialized'){passClear();showLock('Enter your password to sync this device.')}
+  }catch(e){/* offline: keep working locally, sync retries on next change */}
 })();
 if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
 </script></body></html>
