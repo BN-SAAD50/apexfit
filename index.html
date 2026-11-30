@@ -155,7 +155,7 @@ const phDel0=id=>rq(os('photos','readwrite').delete(id));
 const phDel=id=>{if(syncReady)api({action:'deletePhoto',id}).catch(()=>{});return phDel0(id)};
 
 /* 3c. CLOUD SYNC + DEVICE LOCK */
-const SYNC_URL='https://script.google.com/macros/s/AKfycbyybpfhX5Vj3j7dxV5Qyy7iXtmTPZklADO-TxaBjR-PXrsUwEfGKSO4FXRICE0zHxc1/exec';
+const SYNC_URL='https://script.google.com/macros/s/AKfycbxlhEDedZdyQVLOXzAMtw0jnoYpb2CH26vh-I3VP4uqG2mUdJBJfBuxfUpGjyhEnm7swQ/exec';
 const LSKEY='apexfit.auth.v1';
 let syncReady=false,syncT,dirtyTs=0;
 const authGet=()=>{try{return localStorage.getItem(LSKEY)||''}catch(e){return ''}};
