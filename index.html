@@ -152,20 +152,25 @@ const phAll=()=>rq(os('photos').getAll());
 const phPut0=p=>rq(os('photos','readwrite').put(p));
 const phPut=async p=>{const r=await phPut0(p);uploadPhoto(p);return r};
 const phDel0=id=>rq(os('photos','readwrite').delete(id));
-const phDel=id=>{if(syncReady)api({action:'deletePhoto',id}).catch(()=>{});return phDel0(id)};
+const pdGet=()=>{try{return JSON.parse(localStorage.getItem('apexfit.pdel')||'[]')}catch(e){return []}};
+const pdSet=a=>{try{localStorage.setItem('apexfit.pdel',JSON.stringify(a))}catch(e){}};
+async function flushDeletes(){if(!syncReady)return;for(const id of pdGet()){try{const r=await api({action:'deletePhoto',id});if(r&&(r.ok||r.error==='not_found'))pdSet(pdGet().filter(x=>x!==id))}catch(e){return}}}
+const phDel=id=>{pdSet(pdGet().concat([id]));flushDeletes();return phDel0(id)};
 
 /* 3c. CLOUD SYNC + DEVICE LOCK */
 const SYNC_URL='https://script.google.com/macros/s/AKfycbxlhEDedZdyQVLOXzAMtw0jnoYpb2CH26vh-I3VP4uqG2mUdJBJfBuxfUpGjyhEnm7swQ/exec';
 const LSKEY='apexfit.auth.v1';
-let syncReady=false,syncT,dirtyTs=0;
+let syncReady=false,syncT,dirtyTs=0,lastPushed=0;
 const authGet=()=>{try{return localStorage.getItem(LSKEY)||''}catch(e){return ''}};
 const authSet=v=>{try{localStorage.setItem(LSKEY,v)}catch(e){}};
 const authClear=()=>{try{localStorage.removeItem(LSKEY)}catch(e){}};
 const authFields=()=>{const v=authGet();return v.indexOf('tok:')===0?{token:v.slice(4)}:(v?{password:v}:{})};
 const markDirty=k=>{if(k==='localTs'||k==='lastSync')return;dirtyTs=Date.now();kvSet0('localTs',dirtyTs);clearTimeout(syncT);syncT=setTimeout(()=>pushState(),1500)};
 async function api(body){
-  const r=await fetch(SYNC_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({},authFields(),body))});
-  return r.json();
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)throw new Error('offline');
+  const ctl=new AbortController(),tm=setTimeout(()=>ctl.abort(),body.action==='save'||body.action==='savePhoto'||body.action==='getPhoto'?60000:12000);
+  try{const r=await fetch(SYNC_URL,{method:'POST',signal:ctl.signal,headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({},authFields(),body))});
+  return await r.json()}finally{clearTimeout(tm)}
 }
 function syncMsg(t){const el=$('#syncst');if(el)el.textContent=t}
 async function pushState(){
@@ -173,7 +178,7 @@ async function pushState(){
   try{
     const state=JSON.stringify({app:'ApexFitSync',v:1,updatedAt:dirtyTs||Date.now(),cfg:S.cfg,sessions:S.sessions,weights:S.weights,draft:await kvGet('draft',null)});
     const res=await api({action:'save',state});
-    if(res.ok){await kvSet0('lastSync',Date.now());syncMsg('Synced online just now')}
+    if(res.ok){lastPushed=dirtyTs||Date.now();await kvSet0('lastSync',Date.now());syncMsg('Synced online just now')}
     else if(res.error==='unauthorized'||res.error==='wrong_password'){syncReady=false;authClear();showLock('This device was signed out. Enter your password to reconnect.')}
     else syncMsg('Sync failed: '+(res.error||'unknown'));
   }catch(e){syncMsg('Offline. Will sync when you are back online.')}
@@ -215,18 +220,35 @@ function showLock(msg){
       syncPhotos();
     }catch(e){m.textContent='No connection. Try again when you are online.';go.disabled=false}
   };
+  if(!$('#lkskip')){const sk=document.createElement('button');sk.id='lkskip';sk.className='btn g';sk.textContent='Skip, use offline';sk.style.marginTop='10px';go.parentNode.appendChild(sk);sk.onclick=()=>ov.classList.remove('on')}
   go.onclick=submit;
   $('#lkpw').onkeydown=e=>{if(e.key==='Enter')submit()};
 }
-window.addEventListener('online',()=>{pushState();syncPhotos()});
+async function reconnect(){
+  if(!authGet())return;
+  try{
+    if(!syncReady){
+      const res=await api({action:'load'});
+      if(res.ok){syncReady=true;const st=res.state?JSON.parse(res.state):null;
+        if(st&&(st.updatedAt||0)>dirtyTs){await applyRemote(st);location.reload();return}}
+      else if(res.error==='wrong_password'||res.error==='unauthorized'||res.error==='uninitialized'){authClear();showLock('Enter your password to sync this device.');return}
+      else return;
+    }
+    await pushState();syncPhotos();
+  }catch(e){}
+}
+window.addEventListener('online',reconnect);
+setInterval(()=>{if(navigator.onLine&&(!syncReady||dirtyTs>(+lastPushed||0)))reconnect()},60000);
 const poseNameOf=id=>{const l=S.cfg.poses||POSES.map(n=>({id:n,name:n,arch:false}));const x=l.find(y=>y.id===id);return x?x.name:'Other'};
 const uploadPhoto=async p=>{if(!syncReady)return;try{await api({action:'savePhoto',photo:{id:p.id,poseId:p.poseId,poseName:poseNameOf(p.poseId),date:p.date,ts:p.ts,bw:p.bw,thumb:p.thumb,full:p.full}})}catch(e){}};
 let photoSyncRun=false;
 async function syncPhotos(){
   if(!syncReady||photoSyncRun)return;photoSyncRun=true;
   try{
+    await flushDeletes();
     const res=await api({action:'listPhotos'});
     if(!res.ok)return;
+    const pend=new Set(pdGet());res.photos=(res.photos||[]).filter(p=>!pend.has(p.id));
     const serverIds=new Set((res.photos||[]).map(p=>p.id));
     const local=await phAll();
     for(const p of local)if(!serverIds.has(p.id))await uploadPhoto(p);
@@ -511,7 +533,7 @@ function sSettings(sh){
       if(!st||dirtyTs>(st.updatedAt||0))pushState();
       syncPhotos();
     }else if(res.error==='wrong_password'||res.error==='unauthorized'||res.error==='uninitialized'){authClear();showLock('Enter your password to sync this device.')}
-  }catch(e){/* offline: keep working locally, sync retries on next change */}
+  }catch(e){syncMsg('Offline. Will sync when you are back online.')}
 })();
-if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{}));
 </script></body></html>
